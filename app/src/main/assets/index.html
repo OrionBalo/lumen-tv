@@ -764,6 +764,9 @@ const LS = {
   get(k, d) { try { const v = localStorage.getItem('lumen.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem('lumen.' + k, JSON.stringify(v)); } catch (e) { console.warn('storage', e); } },
 };
+/** Save big data a moment later (as text, which is much quicker to store), so the screen updates first. */
+function saveLater(key, val, ms = 2500) { setTimeout(() => { let t; try { t = JSON.stringify(val); } catch { t = val; } IDB.set(key, t); }, ms); }
+async function loadSaved(key) { const v = await IDB.get(key); if (typeof v !== 'string') return v; try { return JSON.parse(v); } catch { return undefined; } }
 const IDB = {
   db: null, mem: new Map(),
   async open() {
@@ -867,7 +870,7 @@ const Android = {
 /* ---------- settings & saved state ---------- */
 const DEF = {
   accent: 'teal', scale: 1, clock: 'auto', ambient: null, chNumbers: true,
-  preview: true, homePreview: true, autoFull: false, zap: 'normal', buffer: 'normal', fmt: 'auto', ua: '',
+  preview: true, homePreview: true, homeSound: true, autoFull: false, zap: 'normal', buffer: 'normal', fmt: 'auto', ua: '',
   fsOnPlay: false, nativePlayer: true, guideDays: 3, epgShift: 0, epgRefresh: 12, plRefresh: 24, remSwitch: false, lite: null,
 };
 const S = Object.assign({}, DEF, LS.get('settings', {}));
@@ -1358,18 +1361,37 @@ function normServer(s) {
 const xtBase = pl => pl.server.replace(/\/+$/, '');
 const xtCred = pl => `${encodeURIComponent(pl.user)}/${encodeURIComponent(pl.pass)}`;
 function xtUrl(pl, action, extra = '') { return `${xtBase(pl)}/player_api.php?username=${encodeURIComponent(pl.user)}&password=${encodeURIComponent(pl.pass)}${action ? '&action=' + action : ''}${extra}`; }
+/* ---------- big provider lists are read in a background worker, so the screen never freezes ---------- */
+function xtMapLive(arr, cmap) { return arr.map((s, i) => ({ k: 'x' + s.stream_id, n: +s.num || i + 1, name: String(s.name || 'Channel ' + (i + 1)).trim(), logo: s.stream_icon || '', group: cmap[s.category_id] || 'Other', tid: s.epg_channel_id || '', x: { id: s.stream_id, ar: +s.tv_archive ? (+s.tv_archive_duration || 1) : 0 } })); }
+function xtMapVod(arr, cmap) { return arr.map(s => ({ k: 'm' + s.stream_id, id: s.stream_id, name: String(s.name || '').trim(), poster: s.stream_icon || '', cat: cmap[s.category_id] || 'Other', rating: +s.rating || 0, added: +s.added || 0, ext: s.container_extension || 'mp4', year: (/\((\d{4})\)/.exec(s.name || '') || [])[1] || '' })); }
+function xtMapSeries(arr, cmap) { return arr.map(s => ({ k: 's' + s.series_id, id: s.series_id, name: String(s.name || '').trim(), poster: s.cover || '', cat: cmap[s.category_id] || 'Other', rating: +s.rating || 0, added: +s.last_modified || 0, plot: s.plot || '', year: String(s.releaseDate || s.release_date || '').slice(0, 4), genre: s.genre || '' })); }
+function xtMapAny(text, kind, cmap) {
+  let d; try { d = JSON.parse(text); } catch (e) { throw new Error('bad-json'); }
+  if (!Array.isArray(d)) d = d && typeof d === 'object' ? Object.values(d) : [];
+  return (kind === 'live' ? xtMapLive : kind === 'vod' ? xtMapVod : xtMapSeries)(d, cmap || {});
+}
+const XT_WORKER = [xtMapLive, xtMapVod, xtMapSeries, xtMapAny].map(f => f.toString()).join('\n') + '\nonmessage = e => { try { postMessage({ ok: xtMapAny(e.data.text, e.data.kind, e.data.cmap) }); } catch (err) { postMessage({ err: String(err && err.message || err) }); } };';
+function xtParse(text, kind, cmap, url) {
+  const bad = () => new Error(`${shortUrl(url)} didn't return valid data`);
+  const onMain = (res, rej) => { try { res(xtMapAny(text, kind, cmap)); } catch (e) { rej(bad()); } };
+  return new Promise((res, rej) => {
+    let w; try { w = new Worker(URL.createObjectURL(new Blob([XT_WORKER], { type: 'text/javascript' }))); } catch (e) { onMain(res, rej); return; }
+    let got = false;
+    w.onmessage = e => { got = true; w.terminate(); if (e.data.err) rej(bad()); else res(e.data.ok); };
+    w.onerror = ev => { if (ev.preventDefault) ev.preventDefault(); w.terminate(); if (!got) onMain(res, rej); };
+    w.postMessage({ text, kind, cmap });
+  });
+}
 async function xtLoad(pl) {
   const ua = pl.ua || S.ua;
   const info = await fetchJSON(xtUrl(pl), { ua, timeout: 30000 });
   if (!info || !info.user_info) throw new Error("The server didn't answer like an Xtream Codes server — check the address");
   if (String(info.user_info.auth) === '0') throw new Error('Login failed — check your username and password');
   if (info.user_info.status && !/active/i.test(info.user_info.status)) toast('Account status: ' + info.user_info.status, { type: 'err' });
-  const [cats, streams] = await Promise.all([fetchJSON(xtUrl(pl, 'get_live_categories'), { ua }), fetchJSON(xtUrl(pl, 'get_live_streams'), { ua })]);
-  const cmap = {}; (Array.isArray(cats) ? cats : []).forEach(c => { cmap[c.category_id] = (c.category_name || 'Other').trim(); });
-  const channels = (Array.isArray(streams) ? streams : []).map((s, i) => ({
-    k: 'x' + s.stream_id, n: +s.num || i + 1, name: (s.name || 'Channel ' + (i + 1)).trim(), logo: s.stream_icon || '', group: cmap[s.category_id] || 'Other',
-    tid: s.epg_channel_id || '', x: { id: s.stream_id, ar: +s.tv_archive ? (+s.tv_archive_duration || 1) : 0 },
-  }));
+  const liveUrl = xtUrl(pl, 'get_live_streams');
+  const [cats, streamsText] = await Promise.all([fetchJSON(xtUrl(pl, 'get_live_categories'), { ua }), fetchText(liveUrl, { ua, timeout: 120000 })]);
+  const cmap = {}; (Array.isArray(cats) ? cats : []).forEach(c => { cmap[c.category_id] = String(c.category_name || 'Other').trim(); });
+  const channels = await xtParse(streamsText, 'live', cmap, liveUrl);
   const ui = info.user_info, si = info.server_info || {};
   return {
     channels, groupOrder: (Array.isArray(cats) ? cats : []).map(c => (c.category_name || 'Other').trim()),
@@ -1379,21 +1401,20 @@ async function xtLoad(pl) {
 }
 async function xtVod(pl, kind) {
   const ua = pl.ua || S.ua;
-  const [cats, items] = await Promise.all([fetchJSON(xtUrl(pl, kind === 'movies' ? 'get_vod_categories' : 'get_series_categories'), { ua }), fetchJSON(xtUrl(pl, kind === 'movies' ? 'get_vod_streams' : 'get_series'), { ua, timeout: 120000 })]);
-  const cmap = {}; const order = []; (Array.isArray(cats) ? cats : []).forEach(c => { cmap[c.category_id] = (c.category_name || 'Other').trim(); order.push(cmap[c.category_id]); });
-  const list = (Array.isArray(items) ? items : []).map(s => kind === 'movies'
-    ? { k: 'm' + s.stream_id, id: s.stream_id, name: (s.name || '').trim(), poster: s.stream_icon || '', cat: cmap[s.category_id] || 'Other', rating: +s.rating || 0, added: +s.added || 0, ext: s.container_extension || 'mp4', year: (/\((\d{4})\)/.exec(s.name || '') || [])[1] || '' }
-    : { k: 's' + s.series_id, id: s.series_id, name: (s.name || '').trim(), poster: s.cover || '', cat: cmap[s.category_id] || 'Other', rating: +s.rating || 0, added: +s.last_modified || 0, plot: s.plot || '', year: String(s.releaseDate || s.release_date || '').slice(0, 4), genre: s.genre || '' });
+  const listUrl = xtUrl(pl, kind === 'movies' ? 'get_vod_streams' : 'get_series');
+  const [cats, itemsText] = await Promise.all([fetchJSON(xtUrl(pl, kind === 'movies' ? 'get_vod_categories' : 'get_series_categories'), { ua }), fetchText(listUrl, { ua, timeout: 180000 })]);
+  const cmap = {}; const order = []; (Array.isArray(cats) ? cats : []).forEach(c => { cmap[c.category_id] = String(c.category_name || 'Other').trim(); order.push(cmap[c.category_id]); });
+  const list = await xtParse(itemsText, kind === 'movies' ? 'vod' : 'series', cmap, listUrl);
   return { list, cats: order };
 }
 async function ensureVod(kind) {
   const have = kind === 'movies' ? D.movies : D.series; if (have) return have;
   const pl = D.pl; if (!pl) return [];
   if (pl.type !== 'xtream') { if (kind === 'movies') D.movies = []; else D.series = []; return []; }
-  const key = 'vod:' + kind + ':' + pl.id; const c = await IDB.get(key);
+  const key = 'vod:' + kind + ':' + pl.id; const c = await loadSaved(key);
   let r = c && Date.now() - c.at < 24 * 36e5 ? c : null;
-  if (!r) { r = await xtVod(pl, kind); r.at = Date.now(); IDB.set(key, r); }
-  else if (Date.now() - c.at > 6 * 36e5) xtVod(pl, kind).then(x => { x.at = Date.now(); IDB.set(key, x); }).catch(() => { });
+  if (!r) { r = await xtVod(pl, kind); r.at = Date.now(); saveLater(key, r, 4000); }
+  else if (Date.now() - c.at > 6 * 36e5) xtVod(pl, kind).then(x => { x.at = Date.now(); saveLater(key, x, 4000); }).catch(() => { });
   if (D.pl !== pl) return [];
   if (kind === 'movies') { D.movies = r.list; D.mcats = r.cats; } else { D.series = r.list; D.scats = r.cats; }
   return r.list;
@@ -1570,12 +1591,22 @@ async function fetchPlaylist(pl) {
   return r;
 }
 async function loadPlaylist(pl, { force } = {}) {
-  const key = 'pl:' + pl.id; let data = force ? null : await IDB.get(key);
+  const key = 'pl:' + pl.id; let data = force ? null : await loadSaved(key);
   if (!data) {
     data = await fetchPlaylist(pl); data.at = Date.now();
-    await IDB.set(key, data); IDB.del('vod:movies:' + pl.id); IDB.del('vod:series:' + pl.id);
+    saveLater(key, data, 1500); IDB.del('vod:movies:' + pl.id); IDB.del('vod:series:' + pl.id);
   } else if (Date.now() - data.at > S.plRefresh * 36e5 && pl.type !== 'demo') {
-    fetchPlaylist(pl).then(d => { d.at = Date.now(); IDB.set(key, d); if (D.pl && D.pl.id === pl.id) { applyData(pl, d); Bus.emit('data'); } }).catch(e => console.warn('background refresh', e));
+    const old = data;
+    setTimeout(() => fetchPlaylist(pl).then(d => {
+      d.at = Date.now(); saveLater(key, d, 1500);
+      if (!D.pl || D.pl.id !== pl.id) return;
+      const sig = x => (x.channels || []).length + '|' + (x.channels || []).map(c => c.k + c.group + c.name).join('').length + '|' + (x.groupOrder || []).join();
+      if (sig(d) === sig(old)) return;                         // nothing changed: leave the screen alone
+      const mv = D.movies, sr = D.series; applyData(pl, d);
+      if (pl.type === 'xtream') { D.movies = mv; D.series = sr; }
+      if (Stage.ch) { const same = D.byKey.get(Stage.ch.k); if (same) Stage.ch = same; }
+      Bus.emit('data-soft');
+    }).catch(e => console.warn('background refresh', e)), 20000);
   }
   pl.count = (data.channels || []).length; pl.at = data.at; savePLS();
   applyData(pl, data);
@@ -1583,7 +1614,7 @@ async function loadPlaylist(pl, { force } = {}) {
 
 /* ---------- guide (EPG) ---------- */
 function epgSources(pl) { return [...new Set([...(pl.epgAuto === false ? [] : D.epgUrls), ...(pl.epg || [])])].filter(Boolean); }
-function maxArchive() { let m = 0; for (const ch of D.channels) m = Math.max(m, archiveDays(ch)); return Math.min(m, 7); }
+function maxArchive() { let m = 0; for (const ch of D.channels) m = Math.max(m, archiveDays(ch)); return Math.min(m, liteOn() ? 2 : 7); }
 function linkEPG() {
   D.chEpg = new Map(); D.ver++; const raw = D.epgRaw; if (!raw || !D.pl) return;
   const ids = raw.data, byLower = new Map(), byName = new Map();
@@ -1603,7 +1634,7 @@ function linkEPG() {
 }
 async function loadEPG({ force } = {}) {
   const pl = D.pl; if (!pl) return;
-  const rec = await IDB.get('epg:' + pl.id);
+  const rec = await loadSaved('epg:' + pl.id);
   if (rec && D.pl === pl) { D.epgRaw = rec; D.epgState.at = rec.at; D.epgState.count = rec.total || 0; linkEPG(); Bus.emit('epg'); }
   const stale = !rec || Date.now() - rec.at > S.epgRefresh * 36e5 || (pl.type === 'demo' && Date.now() - rec.at > 6 * 36e5);
   if (force || stale) await refreshEPG(pl);
@@ -1611,7 +1642,7 @@ async function loadEPG({ force } = {}) {
 async function refreshEPG(pl) {
   if (D.epgState.busy) return;
   const st = D.epgState; const setMsg = m => { st.msg = m; Bus.emit('epgstatus'); };
-  if (pl.type === 'demo') { const r = demoEPG(); await IDB.set('epg:' + pl.id, r); if (D.pl === pl) { D.epgRaw = r; st.at = r.at; linkEPG(); Bus.emit('epg'); } return; }
+  if (pl.type === 'demo') { const r = demoEPG(); saveLater('epg:' + pl.id, r, 500); if (D.pl === pl) { D.epgRaw = r; st.at = r.at; linkEPG(); Bus.emit('epg'); } return; }
   const srcs = epgSources(pl); if (!srcs.length) { setMsg(''); return; }
   st.busy = true; setMsg('Updating guide…');
   const wantIds = [...new Set(D.channels.map(c => (c.tid || '').toLowerCase()).filter(Boolean))];
@@ -1635,7 +1666,7 @@ async function refreshEPG(pl) {
   }
   st.busy = false;
   if (okAny) {
-    merged.at = Date.now(); await IDB.set('epg:' + pl.id, merged);
+    merged.at = Date.now(); saveLater('epg:' + pl.id, merged);
     if (D.pl === pl) { D.epgRaw = merged; st.at = merged.at; st.count = merged.total; linkEPG(); Bus.emit('epg'); }
     setMsg('');
   } else setMsg('Guide update failed');
@@ -1841,13 +1872,13 @@ class NativeEngine {
   emit(ev, a) { this.cb[ev] && this.cb[ev](a); }
   play(src) {
     this.src = src; this.st = { pos: src.start || 0, dur: 0, playing: false, state: 'loading' }; this.stAt = Date.now();
-    this.everPlayed = false; this.userPaused = false; this.emit('loading');
+    this.everPlayed = false; this.userPaused = false; this.emit('loading'); Stage._nl = null;
     Android.call('nativePlay', JSON.stringify({ urls: src.urls, live: src.live !== false, ua: src.ua || '', start: src.start || 0, buffer: S.buffer }));
-    Android.call('nativeVolume', this.muted ? 0 : 1);
+    Android.call('nativeVolume', this.muted ? 0 : 1); this.volSent = true;
   }
   stop() { if (this.src) Android.call('nativeStop'); this.src = null; this.st = {}; }
   pause(p) { this.userPaused = p; this.st.pos = this.pos(); this.stAt = Date.now(); this.st.playing = !p; Android.call('nativePause', !!p); }
-  setMuted(m) { this.muted = m; Android.call('nativeVolume', m ? 0 : 1); }
+  setMuted(m) { if (this.muted === m && this.volSent) return; this.muted = m; this.volSent = true; Android.call('nativeVolume', m ? 0 : 1); }
   seekTo(sec) { sec = Math.max(0, sec || 0); this.st.pos = sec; this.stAt = Date.now(); Android.call('nativeSeek', sec); }
   pos() { const s = this.st; return (s.pos || 0) + (s.playing ? (Date.now() - this.stAt) / 1000 : 0); }
   onEvent(type, d) {
@@ -1932,8 +1963,8 @@ const Stage = {
     const el = this.el;
     if (this.mode === 'slot' && this.slot) {
       const r = this.slot.getBoundingClientRect();
-      if (!r.width || !this.slot.isConnected || !isVisible(this.slot)) { el.style.visibility = 'hidden'; if (this.native) Android.call('nativeLayout', -20000, -20000, 16, 9); return; }
-      if (this.native) { const d = window.devicePixelRatio || 1; Android.call('nativeLayout', Math.round(r.left * d), Math.round(r.top * d), Math.round(r.width * d), Math.round(r.height * d)); }
+      if (!r.width || !this.slot.isConnected || !isVisible(this.slot)) { el.style.visibility = 'hidden'; if (this.native) Stage.nlayout(-20000, -20000, 16, 9); return; }
+      if (this.native) { const d = window.devicePixelRatio || 1; Stage.nlayout(Math.round(r.left * d), Math.round(r.top * d), Math.round(r.width * d), Math.round(r.height * d)); }
       const W = innerWidth, s = r.width / W;
       el.style.visibility = ''; el.style.width = W + 'px'; el.style.height = (r.height / s) + 'px';
       el.style.transform = `translate(${r.left}px,${r.top}px) scale(${s})`; el.style.borderRadius = (14 / s) + 'px'; el.style.setProperty('--inv', (1 / s).toFixed(3));
@@ -1941,10 +1972,11 @@ const Stage = {
     } else if (this.mode === 'full') {
       el.style.visibility = ''; el.style.width = innerWidth + 'px'; el.style.height = innerHeight + 'px';
       el.style.transform = 'translate(0,0) scale(1)'; el.style.borderRadius = '0'; el.style.setProperty('--inv', '1'); Amb.place(null);
-      if (this.native) Android.call('nativeLayout', -1, -1, -1, -1);
+      if (this.native) Stage.nlayout(-1, -1, -1, -1);
     }
     this.syncClasses();
   },
+  nlayout(x, y, w, h) { const k = x + ',' + y + ',' + w + ',' + h; if (k === this._nl) return; this._nl = k; Android.call('nativeLayout', x, y, w, h); },
   syncClasses() {
     const de = document.documentElement, n = this.native, m = this.mode;
     de.classList.toggle('native-on', n); de.classList.toggle('native-full', n && m === 'full'); de.classList.toggle('native-slot', n && m === 'slot');
@@ -2450,7 +2482,7 @@ Views.home = {
     if (!D.pl) { el.append(this.welcome()); return; }
     const ch = this.heroCh = this.heroChannel(); const pid = D.pl.id;
     if (ch) {
-      const [now] = nowNext(ch); const slot = h('div', { class: 'slot', id: 'homeSlot', 'data-muted': '1' }, h('div', { class: 'ph' }, logoEl(ch, 'logo lg')));
+      const [now] = nowNext(ch); const slot = h('div', { class: 'slot', id: 'homeSlot', 'data-muted': S.homeSound === false ? '1' : '0' }, h('div', { class: 'ph' }, logoEl(ch, 'logo lg')));
       slot.addEventListener('click', () => Stage.playChannel(ch, { full: true }));
       el.append(h('div', { class: 'hero' },
         h('div', { class: 'hero-info' },
@@ -2482,6 +2514,8 @@ Views.home = {
     if (D.movies && D.movies.length) row('Recently added movies', [...D.movies].sort((a, b) => (b.added || 0) - (a.added || 0)).slice(0, 18), m => posterCard(m, { on: () => vodDetail('movies', m) }));
     if (D.series && D.series.length && D.pl.type === 'xtream') row('Recently updated series', [...D.series].sort((a, b) => (b.added || 0) - (a.added || 0)).slice(0, 18), s => posterCard(s, { on: () => vodDetail('series', s) }));
     el.scrollTop = keepScroll;
+    const hs = $('#homeSlot');
+    if (hs && View.cur === this && Stage.mode === 'slot' && Stage.kind === 'live' && ch && Stage.ch && Stage.ch.k === ch.k) Stage.attach(hs);
   },
   art() {
     const lines = [[3, 5, 2], [4, 2, 4], [2, 6, 2], [5, 3, 2], [3, 3, 4]];
@@ -2616,6 +2650,7 @@ Views.guide = {
   viewT0() { return this.t0 + this.grid.scrollLeft / this.ppm * 6e4; },
   viewT1() { return this.t0 + (this.grid.scrollLeft + this.grid.clientWidth - this.chw) / this.ppm * 6e4; },
   build(keep) {
+    const hadFocus = this.grid.contains(document.activeElement);
     const g = this.grid; const st = keep ? { l: g.scrollLeft, t: g.scrollTop, fr: this.fr, fs: this.fs, ft: this.ft, t0: this.t0, ppm: this.ppm } : null;
     this.list = channelsOf(this.gk); if (!this.list.length && this.gk !== '__all') { this.gk = '__all'; this.list = channelsOf('__all'); }
     const now = Date.now(); const ma = maxArchive();
@@ -2641,6 +2676,7 @@ Views.guide = {
       g.scrollTop = Math.max(0, r * this.rowh - (g.clientHeight - this.hh) / 2 + this.rowh / 2);
     }
     this.render(true); this.detail();
+    if (hadFocus) { const e = this.entry(); e && focusEl(e, true); }
   },
   progsFor(r) {
     let a = this.cache.get(r); if (a) return a;
@@ -2986,9 +3022,13 @@ Views.search = {
     this.inp.addEventListener('change', () => this.run(this.inp.value));
   },
   entry() { return this.inp; },
-  show() { if (this.q) { this.inp.value = this.q; this.q = ''; } this.run(this.inp.value); if (D.pl && D.pl.type === 'xtream') { ensureVod('movies').catch(() => { }); ensureVod('series').catch(() => { }); } },
-  run(q) {
-    q = String(q || '').trim().toLowerCase(); const r = this.res; r.innerHTML = '';
+  show() { if (this.q) { this.inp.value = this.q; this.q = ''; } this.run(this.inp.value, true); },
+  run(q, force) {
+    q = String(q || '').trim().toLowerCase();
+    const key = q + '|' + D.ver + '|' + !!D.movies + '|' + !!D.series;
+    if (!force && key === this._lastKey && this.res.children.length) return;   // same search: keep the results (and any button you are pressing)
+    this._lastKey = key;
+    const r = this.res; r.innerHTML = '';
     if (!D.pl) { r.append(noPlaylist()); return; }
     if (q.length < 2) { r.append(h('div', { class: 'stip', html: 'Type at least two letters. Search covers channel names, everything in the TV guide, movies and series.<br><br><b>Remote tips</b><br>' + [['OK', 'select / watch'], ['☰', 'options for anything'], ['0–9', 'jump to a channel number'], ['Back', 'go back']].map(([a, b]) => `<kbd>${a}</kbd> ${b}`).join(' &nbsp; ') + (Env.android ? '' : '<br><b>Keyboard</b><br><kbd>G</kbd> guide &nbsp; <kbd>L</kbd> live TV &nbsp; <kbd>M</kbd> multi-view &nbsp; <kbd>/</kbd> search &nbsp; <kbd>F</kbd> full screen') })); return; }
     const sec = (title, items) => { if (!items.length) return; r.append(h('div', { class: 'ssec' }, h('h4', { text: `${title} · ${items.length}` }), h('div', { class: 'srs' }, items))); };
@@ -3004,13 +3044,21 @@ Views.search = {
     progs.sort((x, y) => Math.abs(x[1].s - now) - Math.abs(y[1].s - now));
     sec('In the TV guide', progs.slice(0, 60).sort((x, y) => x[1].s - y[1].s).map(([c, p]) => {
       const live = p.s <= now && p.e > now, fut = p.s > now;
-      return h('button', { class: 'sr', onclick: () => { if (live) Stage.playChannel(c, { full: true }); else if (fut) { toggleRem(c, p); this.run(this.inp.value); } else Stage.playCatchup(c, p); }, oncontextmenu: e => { e.preventDefault(); progMenu(c, p); } },
+      return h('button', { class: 'sr', onclick: () => { if (live) Stage.playChannel(c, { full: true }); else if (fut) { toggleRem(c, p); this.run(this.inp.value, true); } else Stage.playCatchup(c, p); }, oncontextmenu: e => { e.preventDefault(); progMenu(c, p); } },
         logoEl(c), h('div', { class: 'mid' }, h('div', { class: 'a', text: p.t + (p.ep ? ' · ' + p.ep : '') }), h('div', { class: 'b', text: c.name + (p.c ? ' · ' + p.c : '') })),
         h('div', { class: 'when' }, live ? h('span', { class: 'badge live', text: 'Live' }) : fut ? (hasRem(c, p) ? h('span', { class: 'badge warn', html: ic('bell') + whenLabel(p.s) }) : whenLabel(p.s)) : h('span', { class: 'badge acc', html: ic('catchup') + whenLabel(p.s) })));
     }));
     const vod = (list, kind) => (list || []).filter(x => x.name.toLowerCase().includes(q)).slice(0, 30).map(x => h('button', { class: 'sr', onclick: () => vodDetail(kind, x) }, posterBox(h('div', { class: 'logo', style: { width: '2.4rem', height: '3.4rem', position: 'relative' } }), x.poster, ''), h('div', { class: 'mid' }, h('div', { class: 'a', text: x.name }), h('div', { class: 'b', text: [x.year, x.cat].filter(Boolean).join(' · ') }))));
     sec('Movies', vod(D.movies, 'movies')); sec('Series', vod(D.series, 'series'));
     if (!r.children.length) r.append(h('div', { class: 'stip', text: `Nothing found for “${q}”.` }));
+    if (D.pl.type === 'xtream' && (!D.movies || !D.series)) {
+      const b = h('button', { class: 'btn sm', onclick: async () => {
+        b.disabled = true; b.lastChild.textContent = 'Loading movies & series…';
+        try { await ensureVod('movies'); await ensureVod('series'); } catch (e) { toast("Couldn't load movies & series: " + e.message, { type: 'err' }); }
+        if (View.cur === this) { this.run(this.inp.value, true); const f = $('.sr', this.res); if (f && document.body.classList.contains('kbd')) focusEl(f); }
+      } }, h('span', { html: ic('film') }), h('span', { text: 'Also search movies & series' }));
+      r.append(h('div', { class: 'ssec' }, b));
+    }
   },
 };
 
@@ -3088,7 +3136,8 @@ Views.settings = {
       head('Player');
       grp('Live TV');
       tog('preview', 'Preview before full screen', 'First OK plays in the small preview, second OK goes full screen', () => S.preview, v => { S.preview = v; });
-      tog('homePreview', 'Live preview on Home', null, () => S.homePreview, v => { S.homePreview = v; });
+      tog('homePreview', 'Live preview on Home', null, () => S.homePreview, v => { S.homePreview = v; Views.home._sig = null; });
+      tog('homeSound', 'Sound in the Home preview', 'Your last channel plays with sound when the app starts', () => S.homeSound !== false, v => { S.homeSound = v; Views.home._sig = null; });
       tog('autoFull', 'Start with my last channel', 'Opens straight into full screen when the app starts', () => S.autoFull, v => { S.autoFull = v; });
       choice('zap', 'Up / Down in full screen', null, [['normal', 'Change channel (▼ next)'], ['invert', 'Change channel (▲ next)'], ['off', 'Show info instead']]);
       if (Env.android) tog('nativePlayer', 'Use the Android player', 'For previews and full screen. Plays Dolby Digital sound and more video formats. Turn off only if a channel works better without it.', () => S.nativePlayer !== false, v => { S.nativePlayer = v; });
@@ -3255,11 +3304,11 @@ async function activate(id, { force } = {}) {
   toast(n ? `${pl.name}: ${fmtN(n)} channels` : `${pl.name} loaded`, { icon: 'check' });
   Bus.emit('data');
   loadEPG({ force }).catch(e => console.warn(e));
-  if (pl.type === 'xtream') setTimeout(() => { if (D.pl === pl) ensureVod('movies').then(() => ensureVod('series')).then(() => { if (View.curName === 'home') Views.home.render(); }).catch(() => { }); }, 6000);
   return true;
 }
 
 /* ---------- live updates ---------- */
+Bus.on('data-soft', () => { if (View.curName === 'live' && !Nav.top()) Views.live.renderGroups(); });
 Bus.on('data', () => { Views.live.gk = null; Views.guide.gk = '__all'; Views.movies.cat = Views.series.cat = null; if (View.cur) View.refresh(); });
 Bus.on('epg', () => {
   const c = View.curName;
@@ -3330,7 +3379,6 @@ async function boot() {
   View.show(start);
   if (D.pl) {
     loadEPG().catch(e => console.warn(e));
-    if (D.pl.type === 'xtream') setTimeout(() => ensureVod('movies').then(() => ensureVod('series')).then(() => { if (View.curName === 'home' && !$('#v-home').contains(document.activeElement)) Views.home.render(); }).catch(() => { }), 8000);
     if (S.autoFull) { const last = D.byKey.get(ST.last[D.pl.id]); if (last && !isLockedG(last.group)) setTimeout(() => Stage.playChannel(last, { full: true }), 400); }
   }
   if (Env.mode === 'direct' && !LS.get('seenDirect', false) && location.protocol === 'file:') {

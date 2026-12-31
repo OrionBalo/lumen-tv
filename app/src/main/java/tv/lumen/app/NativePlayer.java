@@ -278,6 +278,11 @@ public class NativePlayer {
             lp.topMargin = y;
         }
         lp.gravity = Gravity.TOP | Gravity.START;
+        android.view.ViewGroup.LayoutParams cur = view.getLayoutParams();
+        if (cur instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams c = (FrameLayout.LayoutParams) cur;
+            if (c.width == lp.width && c.height == lp.height && c.leftMargin == lp.leftMargin && c.topMargin == lp.topMargin) return;
+        }
         view.setLayoutParams(lp);
     }
 
